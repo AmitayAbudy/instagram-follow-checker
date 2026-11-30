@@ -36,12 +36,19 @@ You can skip network validation (faster, offline) with:
 python followers_checker.py --skip-validation
 ```
 
+To only see what changed since the last run (no network requests):
+
+```bash
+python followers_checker.py --changes
+```
+
 ## Features & Terminal UI
 
 - **Rich Terminal Dashboard**: Displays summary stats, categorized multi-column tables, and badges for easy scanning.
 - **Interactive Flagging**: Post-run terminal menu allows you to flag celebrities, public figures, or brand accounts you don't expect to follow you back. Flagged accounts are saved to `ignored_users.json` and automatically separated from **The Shame List** on future runs.
 - **Full Profile Caching**: Caches validation results (both valid active profiles and invalid/deleted profiles) in `profile_cache.json`. Subsequent runs skip HTTP checks for all cached profiles, executing instantly!
 - **Incremental Cache Persistence**: Saves progress every 10 network checks so progress is never lost even if interrupted.
+- **Changes Since Last Run**: Every run is remembered in `run_snapshot.json`. Pick "What's changed since last run" in the menu, or use `--changes`, to see who stopped following you, new followers, and who you started or stopped following. Re-running on the same export keeps showing the changes it brought. Username changes are detected by matching follow dates, which survive a rename, and are listed separately. A rename is missed if the date is missing or several people share it, and that person then shows up as both lost and new.
 - **Search & Export**: Interactively search for usernames, export structured reports, or trigger on-demand profile re-validation.
 
 ## CLI flags
@@ -51,6 +58,8 @@ python followers_checker.py --skip-validation
 - `--ignored-file`, `-i`: path to the JSON file storing expected non-followers / celebrities (default: `ignored_users.json`).
 - `--revalidate`, `-r`: force re-validation of all profile statuses over the network, updating the cache.
 - `--non-interactive`, `-n`: disable the interactive menu loop post-run (useful for automated scripts).
+- `--changes`, `-d`: only show what changed since the last run, then exit. Makes no network requests.
+- `--snapshot-file`: path to the JSON file that remembers the previous run (default: `run_snapshot.json`). Use a separate file per account if you check more than one.
 
 ## Network & rate-limiting
 

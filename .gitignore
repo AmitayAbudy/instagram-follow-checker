@@ -2,6 +2,7 @@
 invalid_users_cache.json
 profile_cache.json
 ignored_users.json
+run_snapshot.json*
 *.cache.json
 *.ignored.json
 

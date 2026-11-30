@@ -4,12 +4,24 @@ import json
 import os
 import sys
 import re
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 
 # HTML parsing tag definitions
 USER_TAG = "a"
 TARGET_ATTR = "target"
 TARGET_VALUE = "_blank"
+
+# A list that changes size by more than this between runs is probably a partial export
+LARGE_CHANGE_MIN = 20
+LARGE_CHANGE_RATIO = 0.3
+
+# How many users must agree on the date difference between two runs before renames are matched
+MIN_DATE_MATCHES = 3
+
+# Instagram gives deleted accounts a placeholder name that starts with this
+DELETED_PREFIX = "__deleted__"
 
 # Try importing rich for UI enhancements
 try:
@@ -35,60 +47,67 @@ def parse_arguments():
     parser.add_argument("--ignored-file", "-i", help="Path to the ignored/expected non-followers JSON file", default="ignored_users.json")
     parser.add_argument("--revalidate", "-r", action="store_true", help="Force re-validation of profile existence over network, bypassing valid profile cache")
     parser.add_argument("--non-interactive", "-n", action="store_true", help="Disable interactive terminal menu post-run")
+    parser.add_argument("--changes", "-d", action="store_true", help="Only show what changed since the last run, then exit (no network requests)")
+    parser.add_argument("--snapshot-file", help="Path to the JSON file that remembers the previous run", default="run_snapshot.json")
     return parser.parse_args()
 
-def extract_followers(file_path: str) -> list[str]:
-    """Extracts usernames from a followers JSON or HTML export file."""
+def _parse_html_date(text: str) -> int | None:
+    """Parses an HTML export date such as 'May 20, 2026 11:03 am'.
+
+    The export doesn't state its timezone, so this treats it as UTC;
+    find_renames works out the real difference when comparing runs.
+    """
+    try:
+        parsed = datetime.strptime(text.replace("\u202f", " ").strip(), "%b %d, %Y %I:%M %p")
+    except ValueError:
+        return None
+    return int(parsed.replace(tzinfo=timezone.utc).timestamp())
+
+def _extract_html(file_path: str) -> dict[str, int | None]:
+    with open(file_path, "r", encoding="utf-8") as f:
+        soup = BeautifulSoup(f.read(), 'html.parser')
+    users = {}
+    for tag in soup.find_all(USER_TAG):
+        if tag.get(TARGET_ATTR) == TARGET_VALUE:
+            username = tag.get_text(strip=True).split("/")[-1]
+            if username:
+                date_tag = tag.parent.find_next_sibling("div")
+                users[username] = _parse_html_date(date_tag.get_text()) if date_tag else None
+    return users
+
+def extract_followers(file_path: str) -> dict[str, int | None]:
+    """Extracts {username: follow date} from a followers JSON or HTML export file."""
     if file_path.lower().endswith(('.html', '.htm')):
-        with open(file_path, "r", encoding="utf-8") as f:
-            soup = BeautifulSoup(f.read(), 'html.parser')
-        users = []
-        for tag in soup.find_all(USER_TAG):
-            if tag.get(TARGET_ATTR) == TARGET_VALUE:
-                username = tag.get_text(strip=True).split("/")[-1]
-                if username:
-                    users.append(username)
-        return users
-    
+        return _extract_html(file_path)
+
     with open(file_path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    users = []
+    users = {}
     for item in data:
         if "string_list_data" in item and item["string_list_data"]:
-            username = item["string_list_data"][0].get("value")
+            entry = item["string_list_data"][0]
+            username = entry.get("value")
             if username:
-                users.append(username)
+                users[username] = entry.get("timestamp")
     return users
 
-def extract_following(file_path: str) -> list[str]:
-    """Extracts usernames from a following JSON or HTML export file."""
+def extract_following(file_path: str) -> dict[str, int | None]:
+    """Extracts {username: follow date} from a following JSON or HTML export file."""
     if file_path.lower().endswith(('.html', '.htm')):
-        with open(file_path, "r", encoding="utf-8") as f:
-            soup = BeautifulSoup(f.read(), 'html.parser')
-        users = []
-        for tag in soup.find_all(USER_TAG):
-            if tag.get(TARGET_ATTR) == TARGET_VALUE:
-                username = tag.get_text(strip=True).split("/")[-1]
-                if username:
-                    users.append(username)
-        return users
+        return _extract_html(file_path)
 
     with open(file_path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    users = []
+    users = {}
     following_list = data.get("relationships_following", [])
     for item in following_list:
-        if "title" in item:
-            username = item["title"]
-            if username:
-                users.append(username)
-        elif "string_list_data" in item and item["string_list_data"]:
-            username = item["string_list_data"][0].get("value")
-            if username:
-                users.append(username)
+        entries = item.get("string_list_data") or [{}]
+        username = item["title"] if "title" in item else entries[0].get("value")
+        if username:
+            users[username] = entries[0].get("timestamp")
     return users
 
-def find_non_followers(followers: list[str], following: list[str]) -> list[str]:
+def find_non_followers(followers: dict[str, int | None], following: dict[str, int | None]) -> list[str]:
     """Returns users in 'following' that are not in 'followers'."""
     followers_set = set(followers)
     return [user for user in following if user not in followers_set]
@@ -249,6 +268,175 @@ def parse_user_selections(input_str: str, usernames: list[str]) -> set[str]:
                 selected.add(matches[0])
     return selected
 
+def _load_snapshots(snapshot_file: str) -> dict:
+    """Loads saved runs as {"current": ..., "previous": ...}; either may be None."""
+    empty = {"current": None, "previous": None}
+    if not os.path.exists(snapshot_file):
+        return empty
+    try:
+        with open(snapshot_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        snapshots = {"current": data["current"], "previous": data["previous"]}
+        for snapshot in snapshots.values():
+            if snapshot is not None:
+                for name in ("followers", "following"):
+                    users = snapshot[name]
+                    # Older snapshots saved plain username lists, without follow dates
+                    snapshot[name] = dict(users) if isinstance(users, dict) else dict.fromkeys(users)
+                datetime.fromisoformat(snapshot["last_run"])
+        return snapshots
+    except (ValueError, KeyError, TypeError) as e:
+        backup = snapshot_file + ".bak"
+        os.replace(snapshot_file, backup)
+        print(f"Warning: Snapshot file '{snapshot_file}' is unreadable ({e!r}); moved it to '{backup}' and starting fresh.")
+        return empty
+
+def _save_snapshots(snapshot_file: str, snapshots: dict) -> None:
+    # Write to a temp file first so an interrupted run can't destroy the history.
+    temp_file = snapshot_file + ".tmp"
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(snapshots, f, indent=2)
+    os.replace(temp_file, snapshot_file)
+
+def _format_time(iso_time: str) -> str:
+    return datetime.fromisoformat(iso_time).strftime("%b %d, %Y at %H:%M")
+
+def _match_by_date(old: dict[str, int | None], new: dict[str, int | None],
+                   gone: set[str], appeared: set[str]) -> list[tuple[str, str]]:
+    """Pairs gone and appeared users who share a follow date that nobody else among them has."""
+    common = [(old[u], new[u]) for u in old.keys() & new.keys() if old[u] and new[u]]
+    if not common:
+        return []
+    # HTML exports only have minutes, JSON exports have seconds
+    unit = 60 if any(all(t % 60 == 0 for t in times) for times in zip(*common)) else 1
+
+    # Exports can use different timezones. Users in both lists reveal the difference.
+    shift, votes = Counter(n // unit - o // unit for o, n in common).most_common(1)[0]
+    if votes < max(MIN_DATE_MATCHES, len(common) / 2):
+        return []
+
+    old_by_date, new_by_date = defaultdict(list), defaultdict(list)
+    for user in gone & old.keys():
+        if old[user]:
+            old_by_date[old[user] // unit + shift].append(user)
+    for user in appeared & new.keys():
+        if new[user]:
+            new_by_date[new[user] // unit].append(user)
+    return [(users[0], new_by_date[date][0]) for date, users in old_by_date.items()
+            if len(users) == 1 and len(new_by_date.get(date, [])) == 1]
+
+def find_renames(baseline: dict, current: dict) -> dict[str, str]:
+    """Finds {old username: new username}. A rename keeps its original follow date."""
+    old_names = baseline["followers"].keys() | baseline["following"].keys()
+    new_names = current["followers"].keys() | current["following"].keys()
+    gone, appeared = old_names - new_names, new_names - old_names
+
+    pairs = set()
+    for name in ("followers", "following"):
+        pairs.update(_match_by_date(baseline[name], current[name], gone, appeared))
+
+    # Drop any user the two lists disagree about
+    old_count, new_count = Counter(o for o, _ in pairs), Counter(n for _, n in pairs)
+    return {o: n for o, n in pairs if old_count[o] == 1 and new_count[n] == 1}
+
+def track_changes(snapshot_file: str, followers: dict[str, int | None], following: dict[str, int | None], cache_file: str) -> dict:
+    """Compares this run with the previous one, then records this run.
+
+    Returns {"note": str, "sections": [(title, style, [(username, tag), ...]), ...]}.
+    "sections" is empty when there is nothing to compare against.
+
+    Re-running on the same export keeps the older snapshot as the baseline, so
+    the changes a new export brought stay visible until the next export.
+    """
+    if not followers or not following:
+        # Most likely a bad export; recording it would report everyone as lost.
+        return {"note": "Your followers or following list is empty, so this run was not compared or saved.", "sections": []}
+
+    now_followers, now_following = set(followers), set(following)
+    try:
+        snapshots = _load_snapshots(snapshot_file)
+        last = snapshots["current"]
+        same_export = last is not None and set(last["followers"]) == now_followers and set(last["following"]) == now_following
+        baseline = snapshots["previous"] if same_export else last
+
+        _save_snapshots(snapshot_file, {
+            "current": {
+                "last_run": datetime.now().isoformat(timespec="seconds"),
+                "followers": followers,
+                "following": following,
+            },
+            "previous": baseline,
+        })
+    except OSError as e:
+        return {"note": f"Could not read or save the snapshot file '{snapshot_file}': {e}", "sections": []}
+
+    if baseline is None:
+        if same_export:
+            note = f"No changes since your last run on {_format_time(last['last_run'])} (same export data)."
+        else:
+            note = "This is the first recorded run. Changes will show up once you run with a newer export."
+        return {"note": note, "sections": []}
+
+    if same_export:
+        note = (f"No changes since your last run on {_format_time(last['last_run'])} (same export data).\n"
+                f"Showing the most recent changes, compared with {_format_time(baseline['last_run'])}.")
+    else:
+        note = f"Compared with your last run on {_format_time(baseline['last_run'])}."
+
+    renames = find_renames(baseline, {"followers": followers, "following": following})
+    if not any(baseline["followers"].values()) and not any(baseline["following"].values()):
+        note += "\nThat run has no follow dates saved, so renamed accounts show up as both lost and new."
+
+    # Use current names throughout, so a rename isn't reported as someone leaving and someone joining
+    old_followers = {renames.get(u, u) for u in baseline["followers"]}
+    old_following = {renames.get(u, u) for u in baseline["following"]}
+    _, invalid_cache = load_profile_cache(cache_file)
+
+    for name, old, new in (("followers", old_followers, now_followers), ("following", old_following, now_following)):
+        if abs(len(new) - len(old)) > max(LARGE_CHANGE_MIN, LARGE_CHANGE_RATIO * max(len(old), len(new))):
+            note += (f"\n⚠️ Your {name} list went from {len(old)} to {len(new)}. One of the exports may be incomplete "
+                     "(was it requested for \"All time\"?), so some of these changes may not be real.")
+
+    def deleted_tag(user: str) -> str:
+        return "account deleted" if user.startswith(DELETED_PREFIX) else ""
+
+    def lost_tag(user: str) -> str:
+        if deleted_tag(user):
+            return deleted_tag(user)
+        if user in invalid_cache:
+            return "may be deleted or renamed"
+        return "you still follow them" if user in now_following else ""
+
+    def tagged(users: set[str], tag_for) -> list[tuple[str, str]]:
+        return [(user, tag_for(user)) for user in sorted(users)]
+
+    return {"note": note, "sections": [
+        ("💔 No longer following you", "red", tagged(old_followers - now_followers, lost_tag)),
+        ("🎉 New followers", "green", tagged(now_followers - old_followers,
+            lambda u: "" if u in now_following else "you don't follow them")),
+        ("➕ You started following", "cyan", tagged(now_following - old_following,
+            lambda u: deleted_tag(u) or ("" if u in now_followers else "doesn't follow you back"))),
+        ("➖ You stopped following", "yellow", tagged(old_following - now_following,
+            lambda u: "still follows you" if u in now_followers else "")),
+        ("🔁 Changed username", "blue", [(f"{old} → {new}", deleted_tag(new)) for old, new in sorted(renames.items())]),
+    ]}
+
+def display_changes(changes: dict) -> None:
+    sections = changes["sections"]
+    if HAS_RICH:
+        console.print(Panel(Text(changes["note"]), title="[bold]📈 What's Changed Since Last Run[/bold]", border_style="magenta", expand=False))
+        for title, style, users in sections:
+            console.print(f"\n[bold {style}]{title} ({len(users)})[/bold {style}]")
+            for user, tag in users:
+                console.print(f"  {user}" + (f" [dim]({tag})[/dim]" if tag else ""), highlight=False)
+    else:
+        print("\n📈 What's Changed Since Last Run")
+        print(changes["note"])
+        for title, _, users in sections:
+            print(f"\n{title} ({len(users)})")
+            for user, tag in users:
+                print(f"  {user}" + (f" ({tag})" if tag else ""))
+
 def display_dashboard(followers_count: int, following_count: int,
                       shame_list: list[str], expected_list: list[str],
                       invalid_list: list[str]):
@@ -381,7 +569,7 @@ def export_report(filename: str, followers_count: int, following_count: int,
 def interactive_loop(followers_count: int, following_count: int,
                      valid_non_followers: list[str], invalid_non_followers: list[str],
                      non_followers_all: list[str],
-                     cache_file: str, ignored_file: str):
+                     cache_file: str, ignored_file: str, changes: dict):
     ignored_users = load_ignored_users(ignored_file)
 
     while True:
@@ -397,8 +585,9 @@ def interactive_loop(followers_count: int, following_count: int,
             console.print(" [3] 🔍 Search for a username")
             console.print(" [4] 💾 Export report to text file")
             console.print(" [5] 🔄 Re-validate all profiles over network")
-            console.print(" [6] 🚪 Exit")
-            choice = Prompt.ask("\nSelect an option", choices=["1", "2", "3", "4", "5", "6"], default="6")
+            console.print(" [6] 📈 What's changed since last run")
+            console.print(" [7] 🚪 Exit")
+            choice = Prompt.ask("\nSelect an option", choices=["1", "2", "3", "4", "5", "6", "7"], default="7")
         else:
             print("\nInteractive Menu:")
             print(" [1] Flag account(s) as Expected / Ignored")
@@ -406,8 +595,9 @@ def interactive_loop(followers_count: int, following_count: int,
             print(" [3] Search username")
             print(" [4] Export report to file")
             print(" [5] Re-validate profiles over network")
-            print(" [6] Exit")
-            choice = input("\nSelect an option [1-6] (default 6): ").strip() or "6"
+            print(" [6] What's changed since last run")
+            print(" [7] Exit")
+            choice = input("\nSelect an option [1-7] (default 7): ").strip() or "7"
 
         if choice == "1":
             if not shame_list:
@@ -490,6 +680,10 @@ def interactive_loop(followers_count: int, following_count: int,
             input("\nRe-validation complete. Press Enter to refresh dashboard...")
 
         elif choice == "6":
+            display_changes(changes)
+            input("\nPress Enter to return to menu...")
+
+        elif choice == "7":
             msg = "👋 Goodbye!"
             if HAS_RICH: console.print(f"[bold cyan]{msg}[/bold cyan]")
             else: print(msg)
@@ -507,6 +701,11 @@ def main():
         return
     except json.JSONDecodeError:
         print("Error: Could not decode JSON files. Are you sure they are valid Instagram exports? (Use .html extension for HTML files).")
+        return
+
+    changes = track_changes(args.snapshot_file, followers, following, args.cache_file)
+    if args.changes:
+        display_changes(changes)
         return
 
     non_followers = find_non_followers(followers, following)
@@ -534,7 +733,7 @@ def main():
             len(followers), following_valid,
             valid_non_followers, invalid_non_followers,
             non_followers,
-            args.cache_file, args.ignored_file
+            args.cache_file, args.ignored_file, changes
         )
 
 if __name__ == '__main__':
